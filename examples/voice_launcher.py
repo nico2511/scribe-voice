@@ -148,12 +148,12 @@ class Speaker:
         if self.mode == "auto":
             try:
                 import kokoro  # noqa: F401
-            except ImportError:
+            except Exception:
                 self._kokoro_ok = False
                 return False
         try:
             from kokoro import KPipeline  # noqa: F401
-        except ImportError:
+        except Exception:
             self._kokoro_ok = False
             return False
         self._kokoro_ok = True
@@ -164,7 +164,7 @@ class Speaker:
             return self._play_ok
         try:
             import sounddevice  # noqa: F401
-        except ImportError:
+        except Exception:
             self._play_ok = False
             return False
         self._play_ok = True
@@ -224,13 +224,15 @@ class Speaker:
 
     def _preload_worker(self) -> None:
         try:
-            if not self._load_pipeline_and_warm_voice():
+            if not self.wants_preload() or not self._load_pipeline_and_warm_voice():
                 self._preload_ok = False
         except Exception:
             self._preload_ok = False
 
     def start_preload_background(self) -> None:
-        if not self.wants_preload():
+        if self.dry_run or self.mode == "none":
+            return
+        if self._preload_thread is not None:
             return
         self._preload_thread = threading.Thread(
             target=self._preload_worker,
