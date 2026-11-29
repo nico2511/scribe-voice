@@ -2,6 +2,12 @@
 
 ## Non publié
 
+- Protocole **6** : synthèse vocale Kokoro optionnelle dans le worker (`tts`, `tts_voice`,
+  `tts_offline`, commandes `speak` / `stop_speaking`, événement `speaking`). Défaut `tts: none`
+  (rétro-compatible). Blocage de `start` pendant une lecture TTS.
+- Module `voice_tts.py` (Kokoro + `sounddevice`, préchargement, interruption).
+- Lanceurs : délégation TTS au worker si protocole ≥ 6 ; repli `Speaker` local sinon.
+  Actions `speak_rest` (préfixe) et `repeat_next` ; bouton « Lire » dans le lanceur graphique.
 - Lanceur graphique de démonstration : `examples/voice_launcher_gui.py` (Tkinter),
   raccourci F8 (global sous Windows), spec `examples/voice_launcher_gui.spec`.
   Le worker reste un `voice_worker.exe` séparé (`--exe`, `SCRIBE_VOICE_WORKER`,

@@ -4,7 +4,7 @@ Worker de dictée vocale **local** : reconnaissance vocale avec
 [faster-whisper](https://github.com/SYSTRAN/faster-whisper), piloté par une application
 cliente via un protocole **JSON Lines** sur stdin/stdout.
 
-Version du worker : **1.3.0** ; version du protocole : **5**.
+Version du worker : **1.3.0** ; version du protocole : **6**.
 
 ## À quoi ça sert
 
@@ -136,7 +136,10 @@ pip install -r examples/requirements-launcher.txt
 Le modèle [hexgrad/Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (~82 M de paramètres,
 environ 350 Mo dans le cache Hugging Face) est **préchargé en parallèle** du modèle Whisper au
 démarrage (sauf `--dry-run`). Voix française par défaut : `ff_siwis` (`--tts-voice`). Options :
-`--tts auto` (défaut), `kokoro`, `none`. Si le modèle est déjà dans le cache HF, le lanceur force
+`--tts auto` (défaut), `kokoro`, `none`. Si le worker annonce un protocole **≥ 6**, le TTS est
+délégué au worker (`speak` / `stop_speaking`) et les options `tts`, `tts_voice`, `tts_offline`
+sont transmises dans `init` ; sinon le lanceur utilise son propre `Speaker` Kokoro local.
+Si le modèle est déjà dans le cache HF, le lanceur force
 `HF_HUB_OFFLINE=1` sauf avec `--tts-online` (premier téléchargement). Annonce « Lanceur prêt »
 quand Whisper et Kokoro sont prêts.
 
