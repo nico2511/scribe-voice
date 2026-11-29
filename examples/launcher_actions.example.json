@@ -44,5 +44,21 @@
     "phrases": ["dis bonjour"],
     "action": {"type": "say", "message": "Bonjour depuis le lanceur vocal."},
     "confirm": false
+  },
+  {
+    "phrases": ["répète", "repete", "lis"],
+    "match": "prefix",
+    "action": {"type": "speak_rest"},
+    "confirm": false
+  },
+  {
+    "phrases": [
+      "fais-moi écouter ce que je vais dire",
+      "fais moi ecouter ce que je vais dire",
+      "répète ce que je vais dire",
+      "repete ce que je vais dire"
+    ],
+    "action": {"type": "repeat_next"},
+    "confirm": false
   }
 ]

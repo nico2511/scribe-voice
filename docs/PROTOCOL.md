@@ -1,4 +1,4 @@
-# Protocole JSON Lines de scribe-voice (protocole 5)
+# Protocole JSON Lines de scribe-voice (protocole 6)
 
 Le worker est un processus permanent. L'application cliente (le « parent ») lui écrit des
 **commandes** sur **stdin** et lit des **événements** sur **stdout**.
@@ -19,7 +19,7 @@ Dès le lancement, avant toute commande :
 
 ```json
 {"type": "deps", "ok": true}
-{"type": "ready", "version": "1.3.0", "protocol": 5}
+{"type": "ready", "version": "1.3.0", "protocol": 6}
 ```
 
 - `version` : version sémantique du worker (chaîne).
@@ -29,7 +29,8 @@ Dès le lancement, avant toute commande :
   - `2` : résolution des modèles et mode hors ligne ;
   - `3` : mot-clé, champ `command` et commande `confirm` ;
   - `4` : commandes `start` et `stop`, et `preload` traité en arrière-plan ;
-  - `5` : champ optionnel `end_on_silence_ms` sur `start` et `confirm`.
+  - `5` : champ optionnel `end_on_silence_ms` sur `start` et `confirm` ;
+  - `6` : synthèse vocale Kokoro optionnelle dans le worker (`tts`, `speak`, `stop_speaking`, événement `speaking`).
 
 Si `pyaudio`, `numpy` ou `faster_whisper` ne peut pas être importé, le worker émet
 `{"type": "deps", "ok": false, "error": "<message ImportError>"}`, puis `ready`. Il reste à
@@ -41,12 +42,14 @@ l'écoute, mais `init` échouera.
 |---|---|---|
 | `init` | `{"cmd": "init", "config": {…}}` | Applique la configuration, ouvre PyAudio (une seule fois), puis crée le modèle Whisper ou le recharge si `model_size`, `device`, `compute_type`, `models_dir` ou `offline` ont changé. Le chargement se fait dans un thread : la commande rend la main tout de suite et émet `status`. |
 | `preload` | `{"cmd": "preload", "config": {…}}` | Fait comme `init`, puis attend la fin du chargement en arrière-plan, au plus 300 s, et émet un événement `model` final avec `loaded` à true ou false. Pendant ce temps, les autres commandes, par exemple `ping`, sont traitées. |
-| `start` | `{"cmd": "start"}` ou `{"cmd": "start", "end_on_silence_ms": 700}` | Démarre l'enregistrement. Commande **idempotente** : si un enregistrement est déjà actif ou en train de démarrer, le worker renvoie `recording` `active:true` sans en lancer un second. Voir [Arrêt sur silence](#arrêt-sur-silence-end_on_silence_ms). |
+| `start` | `{"cmd": "start"}` ou `{"cmd": "start", "end_on_silence_ms": 700}` | Démarre l'enregistrement. Commande **idempotente** : si un enregistrement est déjà actif ou en train de démarrer, le worker renvoie `recording` `active:true` sans en lancer un second. Si une synthèse vocale est en cours (`speaking` actif), le worker émet `error` et n'enregistre pas. Voir [Arrêt sur silence](#arrêt-sur-silence-end_on_silence_ms). |
 | `stop` | `{"cmd": "stop"}` | Arrête l'enregistrement et lance la transcription. Commande **idempotente** : si rien n'enregistre, le worker renvoie `recording` `active:false` sans `transcript`. Pendant le délai de démarrage (~220 ms), elle annule le démarrage : `recording` `active:false`, sans `transcript`. |
 | `toggle` | `{"cmd": "toggle"}` | Démarre l'enregistrement, ou l'arrête et lance la transcription. Pendant le délai de démarrage, elle annule : `recording` `active:false`, puis `transcript` vide. |
 | `confirm` | `{"cmd": "confirm", "timeout": 4}` ou `{"cmd": "confirm", "timeout": 4, "end_on_silence_ms": 700}` | Écoute le micro pendant `timeout` secondes (4 par défaut, valeur bornée à [0,5 ; 30]), transcrit, puis émet `confirmation`. Le traitement se fait en arrière-plan. `timeout` reste le plafond. Voir [Arrêt sur silence](#arrêt-sur-silence-end_on_silence_ms). |
 | `ping` | `{"cmd": "ping"}` | Répond `{"type": "pong"}`. |
 | `shutdown` | `{"cmd": "shutdown"}` | Libère PyAudio et termine le processus. La fermeture de stdin (EOF) termine aussi le worker. |
+| `speak` | `{"cmd": "speak", "text": "…"}` (optionnels : `"voice"`, `"speed"`) | Lit le texte via le TTS configuré (thread dédié). Émet `speaking` `active:true` au début et toujours `speaking` `active:false` à la fin. Si le texte est vide, le TTS est désactivé ou indisponible, ou un enregistrement est en cours : `error` sans planter le worker. Une nouvelle lecture interrompt proprement la précédente. |
+| `stop_speaking` | `{"cmd": "stop_speaking"}` | Interrompt la lecture en cours (idempotent si rien n'est en cours). |
 
 Une valeur de `cmd` inconnue produit `{"type": "error", "message": "Commande inconnue : <cmd>"}`.
 Une ligne qui n'est pas du JSON valide produit `{"type": "error", "message": "JSON invalide : …"}`.
@@ -76,6 +79,9 @@ valeur par défaut, et non la valeur précédente.
 | `keyword` | mot-clé attendu en début de phrase (120 caractères au plus) | `Majordome` |
 | `keyword_aliases` | liste de variantes du mot-clé (32 au plus, 120 caractères chacune) | `Major d'homme`, `Major dome`, `Majordom`, `Majordomes` |
 | `log_transcripts` | booléen : journalise les 180 premiers caractères de chaque transcription de dictée | `false` |
+| `tts` | `none` (défaut, aucun import Kokoro), `auto` (active si disponible), `kokoro` (active, erreur si indisponible) | `none` |
+| `tts_voice` | identifiant de voix Kokoro | `ff_siwis` |
+| `tts_offline` | booléen : mode hors ligne Hugging Face pour Kokoro (`HF_HUB_OFFLINE`, `TRANSFORMERS_OFFLINE`) ; défaut = valeur de `offline` | hérite de `offline` |
 
 Les booléens acceptent aussi les chaînes `1`, `true`, `yes` et `on` (casse indifférente).
 
@@ -149,6 +155,7 @@ int16) dans le dossier temporaire du système. Ce fichier est supprimé après l
 | `confirmation` | `answer` (`yes`, `no` ou `unknown`), `text` (str) | Après `confirm`. |
 | `error` | `message` (str, en français) | En cas d'erreur de micro, de modèle, de transcription ou de commande. |
 | `pong` | — | En réponse à `ping`. |
+| `speaking` | `active` (bool) | `true` au début d'une lecture `speak` ; `false` à la fin (y compris interruption ou erreur). |
 
 Un son est joué au début (600 Hz) et à la fin (400 Hz) de l'enregistrement, avec `winsound` et
 donc seulement sous Windows. Il n'est pas joué pendant `confirm`.
@@ -159,6 +166,8 @@ Messages d'erreur émis par le worker :
 |---|---|
 | `Worker non initialisé` | `start`, `stop`, `toggle` ou `confirm` avant un `init` réussi |
 | `Transcription encore en cours — patientez.` | `start` ou `toggle` pendant une transcription |
+| `Enregistrement impossible pendant la synthèse vocale.` | `start` ou `toggle` pendant une lecture TTS |
+| `Synthèse vocale désactivée.` / `indisponible.` / `impossible pendant un enregistrement.` | `speak` selon la config ou l'état |
 | `Confirmation en cours — patientez.` | `start` ou `toggle` pendant un `confirm` |
 | `Confirmation déjà en cours — patientez.` | `confirm` pendant un `confirm` |
 | `Confirmation impossible : enregistrement dictée en cours.` | `confirm` pendant un enregistrement ou son démarrage |

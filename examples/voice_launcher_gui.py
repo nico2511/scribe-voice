@@ -25,6 +25,7 @@ import voice_launcher as vl  # noqa: E402
 
 GUI_MODULE = Path(__file__).resolve()
 MIN_PROTOCOL_END_ON_SILENCE = 5
+MIN_PROTOCOL_WORKER_TTS = 6
 _FILE_LOG_PATH: Path | None = None
 _FILE_LOG_LOCK = threading.Lock()
 
@@ -156,6 +157,7 @@ class LauncherState(str, Enum):
     ECOUTE = "ecoute"
     TRANSCRIPTION = "transcription"
     CONFIRMATION = "confirmation"
+    PAROLE = "parole"
     ERREUR = "erreur"
 
 
@@ -165,6 +167,7 @@ STATE_LABELS: dict[LauncherState, str] = {
     LauncherState.ECOUTE: "Écoute",
     LauncherState.TRANSCRIPTION: "Transcription",
     LauncherState.CONFIRMATION: "Confirmation",
+    LauncherState.PAROLE: "Parole",
     LauncherState.ERREUR: "Erreur",
 }
 
@@ -174,6 +177,7 @@ STATE_COLORS: dict[LauncherState, str] = {
     LauncherState.ECOUTE: "#5bc0de",
     LauncherState.TRANSCRIPTION: "#f0ad4e",
     LauncherState.CONFIRMATION: "#d9534f",
+    LauncherState.PAROLE: "#9b59b6",
     LauncherState.ERREUR: "#d9534f",
 }
 
@@ -194,6 +198,7 @@ class LauncherContext:
     worker_protocol: int | None = None
     recording: bool = False
     end_on_silence_supported: bool = False
+    command_pipeline_active: bool = False
 
 
 def gui_anchor_path() -> Path:
@@ -282,6 +287,13 @@ class LauncherStateMachine:
             },
             LauncherState.CONFIRMATION: {
                 LauncherState.PRET,
+                LauncherState.ERREUR,
+            },
+            LauncherState.PAROLE: {
+                LauncherState.PRET,
+                LauncherState.ECOUTE,
+                LauncherState.TRANSCRIPTION,
+                LauncherState.CONFIRMATION,
                 LauncherState.ERREUR,
             },
             LauncherState.ERREUR: {LauncherState.DEMARRAGE, LauncherState.PRET},
@@ -383,6 +395,9 @@ class JournalSpeaker(vl.Speaker):
 
     def announce(self, text: str) -> None:
         self._log(text)
+        if self.uses_worker_tts():
+            self._speak_via_worker(text, voice=self.voice)
+            return
         if not self._should_speak():
             return
         audio = self._synthesize(text)
@@ -527,6 +542,9 @@ class VoiceLauncherGuiApp:
 
         btn_row = ttk.Frame(self.root)
         btn_row.pack(fill="x", padx=8, pady=8)
+        ttk.Button(btn_row, text="Lire", command=self._on_read_last_phrase).pack(
+            side="left"
+        )
         ttk.Button(btn_row, text="Quitter", command=self.quit).pack(side="right")
         self.root.bind("<F8>", lambda _e: self.on_hotkey_f8())
 
@@ -633,7 +651,9 @@ class VoiceLauncherGuiApp:
             self.bridge.post("worker", evt)
 
         self._session = QuietWorkerSession(self._worker_proc, on_event=on_evt)
-        self._session.send({"cmd": "init", "config": build_config(self.args)})
+        self._session.send(
+            {"cmd": "init", "config": vl.build_launcher_init_config(self.args)}
+        )
 
         try:
             self._wait_worker_ready_blocking()
@@ -644,10 +664,14 @@ class VoiceLauncherGuiApp:
         self._set_state(LauncherState.PRET)
         self._update_worker_banner()
 
-        if not self.args.dry_run:
+        if not self.args.dry_run and not self._speaker.uses_worker_tts():
             self._speaker.start_preload_background()
 
-        tts_ok = self._speaker.wait_preload() if not self.args.dry_run else True
+        tts_ok = (
+            True
+            if self.args.dry_run or self._speaker.uses_worker_tts()
+            else self._speaker.wait_preload()
+        )
         if not tts_ok and self._speaker.wants_preload():
             self._log_line("[avertissement] synthèse vocale non préchargée")
 
@@ -673,6 +697,7 @@ class VoiceLauncherGuiApp:
         self.ctx.worker_protocol = protocol
         self.ctx.end_on_silence_supported = protocol_supports_end_on_silence(protocol)
         self._log_line(f"[ready] version {version} — protocole {protocol}")
+        self._speaker.set_worker_tts(self._session, protocol)
         self._session.wait_for(
             lambda e: e.get("type") == "model" and e.get("loaded") is True,
             timeout=120.0,
@@ -712,6 +737,14 @@ class VoiceLauncherGuiApp:
             self._on_transcript(evt)
         elif typ == "confirmation":
             self._set_state(LauncherState.CONFIRMATION)
+        elif typ == "speaking":
+            if evt.get("active"):
+                self._set_state(LauncherState.PAROLE)
+            elif (
+                not self.ctx.command_pipeline_active
+                and self.ctx.state == LauncherState.PAROLE
+            ):
+                self._set_state(LauncherState.PRET)
         elif typ == "error":
             self._log_line(f"[erreur worker] {evt.get('message', '')}")
 
@@ -758,6 +791,8 @@ class VoiceLauncherGuiApp:
             LauncherState.ECOUTE,
         ):
             return
+        if self.ctx.state == LauncherState.PAROLE:
+            return
         if not self.ctx.recording:
             payload: dict[str, Any] = {"cmd": "start"}
             end_ms = self._effective_end_on_silence_ms()
@@ -790,6 +825,7 @@ class VoiceLauncherGuiApp:
         if self._session is None or self._speaker is None:
             return
         with self._command_lock:
+            self.ctx.command_pipeline_active = True
             self._set_state(LauncherState.TRANSCRIPTION)
 
             def send_confirm(
@@ -853,7 +889,30 @@ class VoiceLauncherGuiApp:
                 self._log_line(f"Erreur commande : {exc}")
                 self._set_state(LauncherState.ERREUR)
                 return
-            self._set_state(LauncherState.PRET)
+            finally:
+                self.ctx.command_pipeline_active = False
+            if self.ctx.state != LauncherState.PAROLE:
+                self._set_state(LauncherState.PRET)
+
+    def _on_read_last_phrase(self) -> None:
+        text = self.ctx.last_phrase.strip()
+        if not text or self._speaker is None:
+            return
+        if self._speaker.uses_worker_tts() and self._session is not None:
+            threading.Thread(
+                target=self._speaker._speak_via_worker,
+                args=(text,),
+                kwargs={"voice": self._speaker.voice},
+                name="read-last-phrase",
+                daemon=True,
+            ).start()
+        else:
+            threading.Thread(
+                target=self._speaker.announce,
+                args=(text,),
+                name="read-last-phrase",
+                daemon=True,
+            ).start()
 
     def quit(self) -> None:
         if self._shutdown_done:

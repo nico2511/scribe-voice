@@ -84,7 +84,7 @@ from voice_keyword import (
 )
 
 WORKER_VERSION = "1.3.0"
-PROTOCOL_VERSION = 5
+PROTOCOL_VERSION = 6
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DOWNLOAD_ROOT = os.path.join(
@@ -149,7 +149,12 @@ DEFAULT_CONFIG = {
     "keyword": DEFAULT_KEYWORD,
     "keyword_aliases": list(DEFAULT_KEYWORD_ALIASES),
     "log_transcripts": False,
+    "tts": "none",
+    "tts_voice": "ff_siwis",
+    "tts_offline": False,
 }
+
+VALID_TTS_MODES = {"none", "auto", "kokoro"}
 
 _HF_REPO_PREFIX = "models--Systran--faster-whisper-"
 
@@ -472,6 +477,14 @@ def sanitize_config(data: dict[str, Any] | None) -> dict[str, Any]:
         cfg["models_dir"] = _normalize_models_dir(cfg.get("models_dir"))
     else:
         cfg["models_dir"] = _resolve_models_dir_from_env()
+    tts = str(cfg.get("tts") or "none").lower()
+    cfg["tts"] = tts if tts in VALID_TTS_MODES else "none"
+    voice = str(cfg.get("tts_voice") or DEFAULT_CONFIG["tts_voice"]).strip()
+    cfg["tts_voice"] = voice[:120] if voice else DEFAULT_CONFIG["tts_voice"]
+    if isinstance(data, dict) and "tts_offline" in data:
+        cfg["tts_offline"] = _coerce_bool(data.get("tts_offline"))
+    else:
+        cfg["tts_offline"] = _coerce_bool(cfg.get("offline"))
     return cfg
 
 
@@ -992,10 +1005,72 @@ class VoiceWorker:
         self._confirm_finishing = False
         self._ptt_end_on_silence_ms: int | None = None
         self._silence_tracker: EndOnSilenceTracker | None = None
+        self._tts: Any | None = None
+        self._tts_preload_thread: threading.Thread | None = None
+        self._speaking = False
+        self._speak_thread: threading.Thread | None = None
+        self._speak_lock = threading.Lock()
+
+    def _tts_mode(self) -> str:
+        return str(self.config.get("tts") or "none").lower()
+
+    def _tts_active(self) -> bool:
+        mode = self._tts_mode()
+        if mode == "none":
+            return False
+        tts = self._get_tts()
+        if tts is None:
+            return mode == "kokoro"
+        return tts.is_available()
+
+    def _get_tts(self) -> Any | None:
+        mode = self._tts_mode()
+        if mode == "none":
+            return None
+        if self._tts is None:
+            from voice_tts import VoiceTts
+
+            self._tts = VoiceTts(
+                voice=str(self.config.get("tts_voice") or "ff_siwis"),
+                offline=_coerce_bool(self.config.get("tts_offline")),
+            )
+        return self._tts
+
+    def _start_tts_preload(self) -> None:
+        mode = self._tts_mode()
+        if mode not in ("auto", "kokoro"):
+            return
+        tts = self._get_tts()
+        if tts is None:
+            return
+
+        def _preload() -> None:
+            try:
+                tts.preload()
+            except Exception as exc:
+                log_error(f"tts preload: {exc}")
+                if mode == "kokoro" and not tts.is_available():
+                    emit({
+                        "type": "error",
+                        "message": "Synthèse vocale Kokoro indisponible.",
+                    })
+
+        self._tts_preload_thread = threading.Thread(
+            target=_preload, name="tts-preload", daemon=True
+        )
+        self._tts_preload_thread.start()
 
     def init(self, config: dict[str, Any] | None) -> None:
         self.config = sanitize_config(config)
         _ensure_logging(self.config.get("app_id"))
+        mode = self._tts_mode()
+        if mode == "kokoro":
+            tts = self._get_tts()
+            if tts is not None and not tts.is_available():
+                emit({
+                    "type": "error",
+                    "message": "Synthèse vocale Kokoro indisponible.",
+                })
         if self.recorder is None:
             try:
                 self.recorder = AudioRecorder()
@@ -1007,6 +1082,7 @@ class VoiceWorker:
             self.transcriber = Transcriber(self.config)
         else:
             self.transcriber.reload(self.config)
+        self._start_tts_preload()
         emit({"type": "status", "recording": False, "depsOk": True})
 
     def toggle(self) -> None:
@@ -1019,6 +1095,12 @@ class VoiceWorker:
         """Démarre l'enregistrement push-to-talk (idempotent)."""
         if not self.recorder:
             emit({"type": "error", "message": "Worker non initialisé"})
+            return
+        if self._speaking:
+            emit({
+                "type": "error",
+                "message": "Enregistrement impossible pendant la synthèse vocale.",
+            })
             return
         if self._confirm_busy:
             emit({
@@ -1069,6 +1151,12 @@ class VoiceWorker:
     def _start(self) -> None:
         if not self.recorder:
             emit({"type": "error", "message": "Worker non initialisé"})
+            return
+        if self._speaking:
+            emit({
+                "type": "error",
+                "message": "Enregistrement impossible pendant la synthèse vocale.",
+            })
             return
         if self._confirm_busy:
             emit({
@@ -1281,8 +1369,69 @@ class VoiceWorker:
             self._confirm_busy = False
             self._confirm_finishing = False
 
+    def stop_speaking(self) -> None:
+        tts = self._get_tts()
+        if tts is not None:
+            try:
+                tts.stop()
+            except Exception as exc:
+                log_error(f"stop_speaking: {exc}")
+        with self._speak_lock:
+            thread = self._speak_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=30.0)
+
+    def speak(
+        self,
+        text: str,
+        *,
+        voice: str | None = None,
+        speed: float | None = None,
+    ) -> None:
+        if not str(text or "").strip():
+            emit({"type": "error", "message": "Texte de synthèse vide."})
+            return
+        mode = self._tts_mode()
+        if mode == "none":
+            emit({"type": "error", "message": "Synthèse vocale désactivée."})
+            return
+        tts = self._get_tts()
+        if tts is None or not tts.is_available():
+            emit({"type": "error", "message": "Synthèse vocale indisponible."})
+            return
+        if self.recording or self._starting:
+            emit({
+                "type": "error",
+                "message": "Synthèse impossible pendant un enregistrement.",
+            })
+            return
+
+        with self._speak_lock:
+            if self._speak_thread is not None and self._speak_thread.is_alive():
+                if tts is not None:
+                    tts.stop()
+                self._speak_thread.join(timeout=30.0)
+
+            def _run() -> None:
+                self._speaking = True
+                emit({"type": "speaking", "active": True})
+                try:
+                    tts.speak(text, voice=voice, speed=speed)
+                except Exception as exc:
+                    log_error(f"speak: {exc}\n{traceback.format_exc()}")
+                    emit({"type": "error", "message": f"Synthèse vocale : {exc}"})
+                finally:
+                    self._speaking = False
+                    emit({"type": "speaking", "active": False})
+
+            self._speak_thread = threading.Thread(
+                target=_run, name="worker-speak", daemon=True
+            )
+            self._speak_thread.start()
+
     def shutdown(self) -> None:
         log("shutdown")
+        self.stop_speaking()
         if self.recorder:
             self.recorder.close()
 
@@ -1363,6 +1512,24 @@ def main() -> None:
                         timeout_sec,
                         parse_end_on_silence_ms(req.get("end_on_silence_ms")),
                     )
+                elif cmd == "speak":
+                    raw_speed = req.get("speed")
+                    speed: float | None
+                    try:
+                        speed = float(raw_speed) if raw_speed is not None else None
+                    except (TypeError, ValueError):
+                        speed = None
+                    voice = req.get("voice")
+                    voice_str = str(voice).strip() if voice is not None else None
+                    if voice_str == "":
+                        voice_str = None
+                    worker.speak(
+                        str(req.get("text") or ""),
+                        voice=voice_str,
+                        speed=speed,
+                    )
+                elif cmd == "stop_speaking":
+                    worker.stop_speaking()
                 else:
                     emit({"type": "error", "message": f"Commande inconnue : {cmd}"})
             except Exception as exc:

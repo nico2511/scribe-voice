@@ -33,6 +33,7 @@ if str(ROOT) not in sys.path:
 EVENT_TYPES = {
     "deps", "ready", "status", "model", "recording",
     "transcribing", "transcript", "confirmation", "error", "pong",
+    "speaking",
 }
 
 

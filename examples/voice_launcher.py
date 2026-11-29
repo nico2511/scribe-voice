@@ -40,6 +40,8 @@ DEFAULT_ACTIONS = _EXAMPLES / "launcher_actions.example.json"
 DEFAULT_CONFIRM_TIMEOUT = 3.5
 DEFAULT_END_ON_SILENCE_MS = 700
 LAUNCHER_READY = "Lanceur pret"
+MIN_PROTOCOL_WORKER_TTS = 6
+REPEAT_NEXT_PROMPT = "Je t'écoute."
 KOKORO_LANG_CODE = "f"
 KOKORO_MODEL_ID = "hexgrad/Kokoro-82M"
 KOKORO_SAMPLE_RATE = 24_000
@@ -129,16 +131,53 @@ class Speaker:
         *,
         dry_run: bool = False,
         tts_online: bool = False,
+        session: WorkerSession | None = None,
+        worker_protocol: int | None = None,
     ) -> None:
         self.mode = mode
         self.voice = voice
         self.dry_run = dry_run
         self.tts_online = tts_online
+        self._session = session
+        self._worker_protocol = worker_protocol
         self._pipeline: Any = None
         self._kokoro_ok: bool | None = None
         self._play_ok: bool | None = None
         self._preload_thread: threading.Thread | None = None
         self._preload_ok = True
+
+    def set_worker_tts(
+        self, session: WorkerSession | None, protocol: int | None
+    ) -> None:
+        self._session = session
+        self._worker_protocol = protocol
+
+    def uses_worker_tts(self) -> bool:
+        if self.dry_run or self.mode == "none":
+            return False
+        if self._session is None or self._worker_protocol is None:
+            return False
+        return self._worker_protocol >= MIN_PROTOCOL_WORKER_TTS
+
+    def _speak_via_worker(
+        self,
+        text: str,
+        *,
+        voice: str | None = None,
+        speed: float | None = None,
+    ) -> None:
+        if self._session is None:
+            return
+        payload: dict[str, Any] = {"cmd": "speak", "text": text}
+        if voice:
+            payload["voice"] = voice
+        if speed is not None:
+            payload["speed"] = speed
+        self._session.send(payload)
+        self._session.wait_for(
+            lambda e: e.get("type") == "speaking" and e.get("active") is False,
+            timeout=120.0,
+        )
 
     def _kokoro_available(self) -> bool:
         if self.mode == "none":
@@ -198,6 +237,8 @@ class Speaker:
         return self._pipeline
 
     def wants_preload(self) -> bool:
+        if self.uses_worker_tts():
+            return False
         if self.dry_run or self.mode == "none":
             return False
         if self.mode == "kokoro":
@@ -278,6 +319,9 @@ class Speaker:
 
     def announce(self, text: str) -> None:
         print(text, flush=True)
+        if self.uses_worker_tts():
+            self._speak_via_worker(text, voice=self.voice)
+            return
         if not self._should_speak():
             return
         audio = self._synthesize(text)
@@ -340,6 +384,26 @@ def phrase_matches(command_text: str, phrase: str) -> bool:
     return norm_cmd.startswith(norm_phrase + " ")
 
 
+def prefix_rest_after_phrase(command_text: str, phrase: str) -> str | None:
+    """Texte apres le prefixe dans la meme phrase (correspondance prefixe)."""
+    raw = command_text.strip()
+    if not raw or not phrase.strip():
+        return None
+    norm_cmd = normalize_command_text(raw)
+    norm_phrase = normalize_command_text(phrase)
+    if not norm_cmd.startswith(norm_phrase):
+        return None
+    rest_norm = norm_cmd[len(norm_phrase) :].strip()
+    if not rest_norm:
+        return None
+    tokens = raw.split()
+    phrase_tokens = phrase.split()
+    if len(tokens) <= len(phrase_tokens):
+        return None
+    rest_tokens = tokens[len(phrase_tokens) :]
+    return " ".join(rest_tokens).strip()
+
+
 def load_actions(path: Path) -> list[dict[str, Any]]:
     try:
         raw = path.read_text(encoding="utf-8")
@@ -384,9 +448,13 @@ def find_action_with_phrase(
     command_text: str, entries: list[dict[str, Any]]
 ) -> tuple[dict[str, Any], str] | None:
     for entry in entries:
+        match_mode = str(entry.get("match") or "").lower()
         for phrase in entry["phrases"]:
             ps = str(phrase)
-            if phrase_matches(command_text, ps):
+            if match_mode == "prefix":
+                if prefix_rest_after_phrase(command_text, ps) is not None:
+                    return entry, ps
+            elif phrase_matches(command_text, ps):
                 return entry, ps
     return None
 
@@ -440,8 +508,34 @@ def execute_action(action: dict[str, Any], *, dry_run: bool) -> None:
         message = action.get("message", "")
         if dry_run:
             print(f"[launcher] {message}", flush=True)
+    elif typ in ("speak_rest", "repeat_next"):
+        if dry_run:
+            print(f"[launcher] dry-run {typ}", flush=True)
     else:
         print(f"[launcher] type d'action inconnu : {typ!r}", flush=True)
+
+
+def _listen_and_transcript(
+    session: WorkerSession,
+    *,
+    end_on_silence_ms: int | None,
+) -> str:
+    payload: dict[str, Any] = {"cmd": "start"}
+    if end_on_silence_ms is not None:
+        payload["end_on_silence_ms"] = end_on_silence_ms
+    session.send(payload)
+    session.recording = True
+    session.send({"cmd": "stop"})
+    session.recording = False
+    session.wait_for(
+        lambda e: e.get("type") == "recording" and e.get("active") is False,
+        timeout=30.0,
+    )
+    evt = session.wait_for(
+        lambda e: e.get("type") == "transcript",
+        timeout=120.0,
+    )
+    return str(evt.get("text", "")).strip()
 
 
 def handle_command(
@@ -495,6 +589,29 @@ def handle_command(
         if answer != "yes":
             spk.announce("Annule.")
             return
+    typ = action.get("type")
+    if typ == "speak_rest":
+        rest = prefix_rest_after_phrase(command_text, matched_phrase)
+        if not rest:
+            print("[launcher] rien a lire apres le prefixe", flush=True)
+            return
+        if dry_run:
+            print(f"[launcher] dry-run speak_rest : {rest!r}", flush=True)
+            return
+        spk.announce(rest)
+        return
+    if typ == "repeat_next":
+        if dry_run:
+            print("[launcher] dry-run repeat_next", flush=True)
+            return
+        spk.announce_and_wait(REPEAT_NEXT_PROMPT)
+        text = _listen_and_transcript(
+            session, end_on_silence_ms=end_on_silence_ms
+        )
+        if text:
+            spk.announce(text)
+        return
+
     runner = execute or (lambda a, dr: execute_action(a, dry_run=dr))
     runner(action, dry_run)
     if dry_run:
@@ -560,6 +677,30 @@ def _default_send_confirm(
 def apply_models_dir_from_env(args: argparse.Namespace) -> None:
     if not args.models_dir and (env := os.environ.get("SCRIBE_VOICE_MODELS_DIR")):
         args.models_dir = env
+
+
+def build_launcher_init_config(args: argparse.Namespace) -> dict[str, Any]:
+    cfg = build_config(args)
+    if args.dry_run or args.tts == "none":
+        return cfg
+    cfg["tts"] = args.tts
+    cfg["tts_voice"] = args.tts_voice
+    cfg["tts_offline"] = not args.tts_online
+    if args.offline:
+        cfg["offline"] = True
+        cfg["tts_offline"] = True
+    return cfg
+
+
+def _coerce_worker_protocol(ready_evt: dict[str, Any]) -> int | None:
+    raw = ready_evt.get("protocol")
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, float) and raw.is_integer():
+        return int(raw)
+    return None
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -643,8 +784,6 @@ def main(argv: list[str] | None = None) -> int:
         dry_run=args.dry_run,
         tts_online=args.tts_online,
     )
-    if not args.dry_run:
-        speaker.start_preload_background()
 
     cmd = launcher_worker_command(args)
     env = os.environ.copy()
@@ -657,15 +796,29 @@ def main(argv: list[str] | None = None) -> int:
         env=env,
     )
     session = WorkerSession(proc)
-    session.send({"cmd": "init", "config": build_config(args)})
+    session.send({"cmd": "init", "config": build_launcher_init_config(args)})
     worker_ok = True
+    protocol: int | None = None
     try:
-        session.wait_ready_and_model()
+        session.wait_for(lambda e: e.get("type") == "deps")
+        ready = session.wait_for(lambda e: e.get("type") == "ready")
+        protocol = _coerce_worker_protocol(ready)
+        speaker.set_worker_tts(session, protocol)
+        if not speaker.uses_worker_tts() and not args.dry_run:
+            speaker.start_preload_background()
+        session.wait_for(
+            lambda e: e.get("type") == "model" and e.get("loaded") is True,
+            timeout=120.0,
+        )
     except (TimeoutError, RuntimeError) as exc:
         print(f"Echec a l'initialisation : {exc}", file=sys.stderr)
         worker_ok = False
 
-    tts_ok = speaker.wait_preload() if not args.dry_run else True
+    tts_ok = (
+        True
+        if args.dry_run or speaker.uses_worker_tts()
+        else speaker.wait_preload()
+    )
 
     if not worker_ok:
         session.shutdown()
