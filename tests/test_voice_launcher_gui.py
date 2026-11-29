@@ -133,3 +133,60 @@ def test_launcher_context_defaults() -> None:
     ctx = vlg.LauncherContext()
     assert ctx.state == vlg.LauncherState.DEMARRAGE
     assert ctx.end_on_silence_supported is False
+
+
+def _transcript_test_app() -> tuple[vlg.VoiceLauncherGuiApp, list[str]]:
+    app = object.__new__(vlg.VoiceLauncherGuiApp)
+    app.ctx = vlg.LauncherContext()
+    app.ctx.state = vlg.LauncherState.TRANSCRIPTION
+    app.fsm = vlg.LauncherStateMachine(vlg.LauncherState.TRANSCRIPTION)
+
+    class _PhraseVar:
+        value: str = ""
+
+        def set(self, text: str) -> None:
+            self.value = text
+
+    app._phrase_var = _PhraseVar()
+    app._status_canvas = MagicMock()
+    app._status_oval = 0
+    app._status_label = MagicMock()
+    app._schedule_ui = lambda fn: fn()
+    app._log = MagicMock()
+    app._log.configure = MagicMock()
+    app._log.insert = MagicMock()
+    app._log.see = MagicMock()
+
+    pipeline: list[str] = []
+    app._run_command_pipeline = lambda text: pipeline.append(text)
+    return app, pipeline
+
+
+def test_on_transcript_without_command_shows_phrase_and_returns_to_ready(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logged: list[str] = []
+    monkeypatch.setattr(vlg, "_write_file_log", lambda msg: logged.append(msg))
+
+    app, pipeline = _transcript_test_app()
+    app._on_transcript({"text": "phrase sans mot-cle", "command": None})
+    assert app.ctx.last_phrase == "phrase sans mot-cle"
+    assert app._phrase_var.value == "phrase sans mot-cle"
+    assert "[transcrit] phrase sans mot-cle" in logged
+    assert app.ctx.state == vlg.LauncherState.PRET
+    assert pipeline == []
+
+    logged.clear()
+    app.ctx.state = vlg.LauncherState.TRANSCRIPTION
+    app.fsm = vlg.LauncherStateMachine(vlg.LauncherState.TRANSCRIPTION)
+    app._on_transcript({"text": "   "})
+    assert "[transcrit] (vide)" in logged
+    assert app.ctx.state == vlg.LauncherState.PRET
+    assert pipeline == []
+
+    logged.clear()
+    app.ctx.state = vlg.LauncherState.TRANSCRIPTION
+    app.fsm = vlg.LauncherStateMachine(vlg.LauncherState.TRANSCRIPTION)
+    app._on_transcript({"command": {"text": ""}, "text": "ignored"})
+    assert "[transcrit] ignored" in logged
+    assert pipeline == []

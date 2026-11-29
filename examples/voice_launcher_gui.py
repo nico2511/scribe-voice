@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import io
 import os
 import queue
 import subprocess
 import sys
 import threading
+import traceback
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -23,6 +25,127 @@ import voice_launcher as vl  # noqa: E402
 
 GUI_MODULE = Path(__file__).resolve()
 MIN_PROTOCOL_END_ON_SILENCE = 5
+_FILE_LOG_PATH: Path | None = None
+_FILE_LOG_LOCK = threading.Lock()
+
+
+def default_gui_log_path() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / "voice_launcher_gui.log"
+    return Path.cwd() / "voice_launcher_gui.log"
+
+
+def _write_file_log(msg: str) -> None:
+    if _FILE_LOG_PATH is None:
+        return
+    line = msg if msg.endswith("\n") else msg + "\n"
+    try:
+        with _FILE_LOG_LOCK:
+            with _FILE_LOG_PATH.open("a", encoding="utf-8", errors="replace") as fh:
+                fh.write(line)
+                fh.flush()
+    except OSError:
+        pass
+
+
+def _redirect_crt_streams(log_path: Path) -> None:
+    if sys.platform != "win32":
+        return
+    import ctypes
+
+    path_b = os.fsencode(str(log_path))
+    mode_b = b"a"
+    for dll_name in ("ucrtbase", "msvcrt"):
+        try:
+            libc = ctypes.CDLL(dll_name)
+        except OSError:
+            continue
+        try:
+            libc.freopen.argtypes = [
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+                ctypes.c_int,
+            ]
+            libc.freopen.restype = ctypes.c_void_p
+        except Exception:
+            continue
+        for fd in (1, 2):
+            try:
+                libc.freopen(path_b, mode_b, fd)
+            except Exception:
+                pass
+
+
+def _ensure_stdio_and_file_log(log_path: Path) -> None:
+    global _FILE_LOG_PATH
+    resolved = log_path.expanduser().resolve()
+    _FILE_LOG_PATH = resolved
+    try:
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+
+    if getattr(sys, "frozen", False) and sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.kernel32.FreeConsole()
+        except Exception:
+            pass
+
+    try:
+        log_fd = os.open(
+            str(resolved),
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+            0o644,
+        )
+    except OSError:
+        return
+
+    if getattr(sys, "frozen", False):
+        try:
+            os.dup2(log_fd, 1)
+            os.dup2(log_fd, 2)
+        except OSError:
+            pass
+        try:
+            out = io.TextIOWrapper(
+                io.FileIO(log_fd, "a", closefd=False),
+                encoding="utf-8",
+                errors="replace",
+                line_buffering=True,
+            )
+            sys.stdout = out
+            sys.stderr = out
+        except Exception:
+            pass
+        if sys.stdin is None:
+            try:
+                sys.stdin = open(os.devnull, encoding="utf-8")
+            except OSError:
+                pass
+        _redirect_crt_streams(resolved)
+
+
+def _install_exception_hooks() -> None:
+    def _log_unhandled(label: str, exc: BaseException) -> None:
+        _write_file_log(f"{label}: {exc}")
+        _write_file_log("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
+
+    def sys_hook(exc_type: type[BaseException], exc: BaseException, tb: Any) -> None:
+        if exc_type is KeyboardInterrupt:
+            sys.__excepthook__(exc_type, exc, tb)
+            return
+        _write_file_log("".join(traceback.format_exception(exc_type, exc, tb)))
+        sys.__excepthook__(exc_type, exc, tb)
+
+    def thread_hook(args: threading.ExceptHookArgs) -> None:
+        _log_unhandled(f"exception fil {args.thread.name}", args.exc_value)
+        if threading.__excepthook__ is not None:
+            threading.__excepthook__(args)
+
+    sys.excepthook = sys_hook
+    threading.excepthook = thread_hook
 
 HotkeyKind = Literal["f8"]
 
@@ -324,7 +447,25 @@ class GlobalHotkeyListener:
 
 
 def parse_gui_args(argv: list[str] | None = None) -> argparse.Namespace:
-    return vl.parse_args(argv)
+    raw = list(sys.argv[1:] if argv is None else argv)
+    log_path: Path | None = None
+    cleaned: list[str] = []
+    i = 0
+    while i < len(raw):
+        tok = raw[i]
+        if tok == "--log":
+            if i + 1 < len(raw) and not raw[i + 1].startswith("-"):
+                log_path = Path(raw[i + 1])
+                i += 2
+                continue
+            log_path = default_gui_log_path()
+            i += 1
+            continue
+        cleaned.append(tok)
+        i += 1
+    args = vl.parse_args(cleaned)
+    args.log = log_path
+    return args
 
 
 class VoiceLauncherGuiApp:
@@ -412,6 +553,8 @@ class VoiceLauncherGuiApp:
             pass
 
     def _log_line(self, msg: str) -> None:
+        _write_file_log(msg)
+
         def write() -> None:
             self._log.configure(state="normal")
             self._log.insert("end", msg + "\n")
@@ -425,6 +568,7 @@ class VoiceLauncherGuiApp:
         self.ctx.state = self.fsm.state
         color = STATE_COLORS.get(self.ctx.state, "#999")
         label = STATE_LABELS.get(self.ctx.state, self.ctx.state.value)
+        _write_file_log(f"état : {label}")
 
         def refresh() -> None:
             self._status_canvas.itemconfig(self._status_oval, fill=color)
@@ -444,6 +588,13 @@ class VoiceLauncherGuiApp:
 
     def _bootstrap(self) -> None:
         try:
+            self._bootstrap_body()
+        except Exception as exc:
+            _write_file_log("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
+            self._fail_init(f"Échec au démarrage : {exc}")
+
+    def _bootstrap_body(self) -> None:
+        try:
             self._entries = vl.load_actions(self.args.actions)
         except ValueError as exc:
             self._fail_init(str(exc))
@@ -456,8 +607,6 @@ class VoiceLauncherGuiApp:
             dry_run=self.args.dry_run,
             tts_online=self.args.tts_online,
         )
-        if not self.args.dry_run:
-            self._speaker.start_preload_background()
 
         try:
             cmd = worker_command_for_gui(self.args)
@@ -486,15 +635,17 @@ class VoiceLauncherGuiApp:
         self._session = QuietWorkerSession(self._worker_proc, on_event=on_evt)
         self._session.send({"cmd": "init", "config": build_config(self.args)})
 
-        worker_ok = True
         try:
             self._wait_worker_ready_blocking()
         except (TimeoutError, RuntimeError) as exc:
-            worker_ok = False
             self._fail_init(f"Échec à l'initialisation : {exc}")
-
-        if not worker_ok:
             return
+
+        self._set_state(LauncherState.PRET)
+        self._update_worker_banner()
+
+        if not self.args.dry_run:
+            self._speaker.start_preload_background()
 
         tts_ok = self._speaker.wait_preload() if not self.args.dry_run else True
         if not tts_ok and self._speaker.wants_preload():
@@ -511,8 +662,6 @@ class VoiceLauncherGuiApp:
             )
 
         self._speaker.announce(vl.LAUNCHER_READY)
-        self._set_state(LauncherState.PRET)
-        self._update_worker_banner()
 
     def _wait_worker_ready_blocking(self) -> None:
         assert self._session is not None
@@ -568,21 +717,28 @@ class VoiceLauncherGuiApp:
 
     def _on_transcript(self, evt: dict[str, Any]) -> None:
         cmd_obj = evt.get("command")
-        if not isinstance(cmd_obj, dict):
-            self._set_state(LauncherState.PRET)
-            return
-        text = str(cmd_obj.get("text", "")).strip()
-        if not text:
-            self._set_state(LauncherState.PRET)
-            return
-        self.ctx.last_phrase = text
-        self._phrase_var.set(text)
-        threading.Thread(
-            target=self._run_command_pipeline,
-            args=(text,),
-            name="command-pipeline",
-            daemon=True,
-        ).start()
+        if isinstance(cmd_obj, dict):
+            cmd_text = str(cmd_obj.get("text", "")).strip()
+            if cmd_text:
+                self.ctx.last_phrase = cmd_text
+                self._phrase_var.set(cmd_text)
+                self._log_line(f"[commande] {cmd_text}")
+                threading.Thread(
+                    target=self._run_command_pipeline,
+                    args=(cmd_text,),
+                    name="command-pipeline",
+                    daemon=True,
+                ).start()
+                return
+
+        raw_text = str(evt.get("text", "")).strip()
+        if raw_text:
+            self.ctx.last_phrase = raw_text
+            self._phrase_var.set(raw_text)
+            self._log_line(f"[transcrit] {raw_text}")
+        else:
+            self._log_line("[transcrit] (vide)")
+        self._set_state(LauncherState.PRET)
 
     def _effective_end_on_silence_ms(self) -> int | None:
         if not self.ctx.end_on_silence_supported:
@@ -723,8 +879,12 @@ class VoiceLauncherGuiApp:
 
 
 def main(argv: list[str] | None = None) -> int:
-    _configure_stdio()
     args = parse_gui_args(argv)
+    log_path = getattr(args, "log", None)
+    if log_path is not None or getattr(sys, "frozen", False):
+        _ensure_stdio_and_file_log(log_path or default_gui_log_path())
+    _configure_stdio()
+    _install_exception_hooks()
     app = VoiceLauncherGuiApp(args)
     return app.run()
 

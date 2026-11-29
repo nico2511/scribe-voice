@@ -9,23 +9,37 @@ from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 block_cipher = None
 
-_kokoro_datas = collect_data_files("kokoro", include_py_files=False)
-_espeak_datas = collect_data_files("espeakng_loader", include_py_files=False)
-datas = _kokoro_datas + _espeak_datas
+_datas_packages = (
+    "kokoro",
+    "espeakng_loader",
+    "language_tags",
+    "misaki",
+    "phonemizer",
+    "segments",
+    "csvw",
+)
+datas = []
+for _pkg in _datas_packages:
+    datas += collect_data_files(_pkg, include_py_files=False)
 
 hiddenimports = [
     "kokoro",
     "sounddevice",
     "soundfile",
     "espeakng_loader",
+    "language_tags",
+    "misaki",
+    "phonemizer",
     "numpy",
     "huggingface_hub",
     "torch",
-] + collect_submodules("kokoro")
+] + collect_submodules("kokoro") + collect_submodules("misaki") + collect_submodules(
+    "language_tags"
+)
 
 a = Analysis(
-    ["examples/voice_launcher_gui.py"],
-    pathex=["examples"],
+    ["voice_launcher_gui.py"],
+    pathex=[".", ".."],
     binaries=[],
     datas=datas,
     hiddenimports=hiddenimports,
