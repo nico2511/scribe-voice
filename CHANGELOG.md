@@ -1,6 +1,8 @@
 # Changelog
 
-## Non publié
+## v1.4.0 — 2026-12-02
+
+Version du worker **1.4.0**. Le protocole passe à **6**.
 
 - Protocole **6** : synthèse vocale Kokoro optionnelle dans le worker (`tts`, `tts_voice`,
   `tts_offline`, commandes `speak` / `stop_speaking`, événement `speaking`). Défaut `tts: none`
@@ -12,6 +14,10 @@
   raccourci F8 (global sous Windows), spec `examples/voice_launcher_gui.spec`.
   Le worker reste un `voice_worker.exe` séparé (`--exe`, `SCRIBE_VOICE_WORKER`,
   ou à côté du lanceur graphique).
+- Correctifs du lanceur graphique Windows : journal fichier `voice_launcher_gui.log` (option `--log`),
+  démarrage fiable en mode figé (console libérée, descripteurs redirigés), worker lancé avant
+  Kokoro et état « Prêt » dès que le worker est prêt, erreurs d'initialisation affichées,
+  toutes les transcriptions journalisées et affichées, spec PyInstaller complétée (données Kokoro).
 
 ## v1.3.0 — 2026-11-28
 
