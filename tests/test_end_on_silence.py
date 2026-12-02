@@ -63,11 +63,11 @@ def test_parse_end_on_silence_ms():
     assert vs.parse_end_on_silence_ms(99_999) == 60_000
 
 
-def test_protocol_version_announces_five(worker_factory):
+def test_protocol_version_announces_six(worker_factory):
     w = worker_factory()
     w.wait_type("deps")
     ready = w.wait_type("ready")
-    assert ready.get("protocol") == 5
+    assert ready.get("protocol") == 6
 
 
 def test_start_without_end_on_silence_unchanged(worker_factory, tmp_path):
