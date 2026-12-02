@@ -32,6 +32,9 @@ def test_valid_values_kept_and_normalized():
         "keyword": "Majordome",
         "keyword_aliases": list(vw.DEFAULT_CONFIG["keyword_aliases"]),
         "log_transcripts": False,
+        "tts": "none",
+        "tts_voice": "ff_siwis",
+        "tts_offline": False,
     }
 
 
