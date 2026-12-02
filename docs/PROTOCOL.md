@@ -19,7 +19,7 @@ Dès le lancement, avant toute commande :
 
 ```json
 {"type": "deps", "ok": true}
-{"type": "ready", "version": "1.3.0", "protocol": 6}
+{"type": "ready", "version": "1.4.0", "protocol": 6}
 ```
 
 - `version` : version sémantique du worker (chaîne).
