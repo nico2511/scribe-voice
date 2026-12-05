@@ -219,6 +219,50 @@ def test_voice_tts_injectable_without_kokoro() -> None:
     assert played
 
 
+def test_gui_command_pipeline_clears_parole_after_repeat_style_tts() -> None:
+    """repeat_next : speaking:false arrive pendant le pipeline ; l'état doit revenir à Prêt."""
+
+    app = object.__new__(vlg.VoiceLauncherGuiApp)
+    app.ctx = vlg.LauncherContext()
+    app.fsm = vlg.LauncherStateMachine(vlg.LauncherState.PRET)
+    app.ctx.state = app.fsm.state
+    app._status_canvas = MagicMock()
+    app._status_oval = 0
+    app._status_label = MagicMock()
+    app._action_var = MagicMock()
+    app._result_var = MagicMock()
+    app._schedule_ui = lambda fn: fn()
+    app._log_line = lambda _msg: None
+    app._command_lock = threading.Lock()
+    app._session = MagicMock()
+    app._speaker = MagicMock()
+    app._entries = []
+    app.args = MagicMock(
+        dry_run=False,
+        confirm_timeout=30.0,
+        verbose=False,
+        end_on_silence_ms=700,
+    )
+    app.ctx.end_on_silence_supported = True
+
+    def set_state(state: vlg.LauncherState) -> None:
+        app.fsm.transition(state)
+        app.ctx.state = app.fsm.state
+
+    app._set_state = set_state  # type: ignore[method-assign]
+
+    def fake_handle_command(*_a: Any, **_k: Any) -> None:
+        app._handle_worker_event({"type": "speaking", "active": True})
+        app._handle_worker_event({"type": "speaking", "active": False})
+        assert app.ctx.state == vlg.LauncherState.PAROLE
+
+    with patch.object(vl, "handle_command", side_effect=fake_handle_command):
+        app._run_command_pipeline("fais-moi écouter")
+
+    assert not app.ctx.command_pipeline_active
+    assert app.ctx.state == vlg.LauncherState.PRET
+
+
 def test_gui_speaking_event_sets_parole() -> None:
     app = object.__new__(vlg.VoiceLauncherGuiApp)
     app.ctx = vlg.LauncherContext()
