@@ -891,7 +891,10 @@ class VoiceLauncherGuiApp:
                 return
             finally:
                 self.ctx.command_pipeline_active = False
-            if self.ctx.state != LauncherState.PAROLE:
+            # « repeat_next » et autres commandes TTS peuvent émettre speaking:false
+            # pendant que command_pipeline_active est encore True (ignoré dans
+            # _handle_worker_event) : revenir à Prêt une fois le pipeline terminé.
+            if self.ctx.state != LauncherState.ERREUR:
                 self._set_state(LauncherState.PRET)
 
     def _on_read_last_phrase(self) -> None:
